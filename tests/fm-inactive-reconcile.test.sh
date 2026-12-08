@@ -1156,6 +1156,34 @@ test_scan_worker_bounds_scan_lock_without_caller() {
   pass "scan worker bounds scan lock contention without the caller's timeout"
 }
 
+test_scan_deadline_survives_caller_timeout() {
+  local lock real_sleep marker rc=0
+  make_world caller-timeout
+  lock="$MAIN/state/.inactive-outcome-reconcile.lock"
+  mkdir "$lock"
+  printf '%s\n' "$$" > "$lock/pid"
+  real_sleep=$(type -P sleep)
+  marker="$WORLD/term-resistant-survived"
+  mkdir "$WORLD/stubborn"
+  cat > "$WORLD/stubborn/sleep" <<SH
+#!/usr/bin/env bash
+trap '' TERM
+"$real_sleep" 4
+: > "$marker"
+SH
+  chmod +x "$WORLD/stubborn/sleep"
+
+  # The caller's one-second bound fires before the scan's two-second deadline.
+  fm_run_timed 1 env PATH="$WORLD/stubborn:$WORLD/fakebin:$PATH" FM_HOME="$MAIN" \
+    FM_INACTIVE_RECONCILE_BUDGET_SECS=1 FM_INACTIVE_RECONCILE_SECS=60 \
+    FM_INACTIVE_CREW_STATE_BIN="$WORLD/fakebin/fm-crew-state.sh" \
+    FM_FORGE_LOG="$WORLD/forge.log" bash -c '"$@" scan --startup' _ "$RECON" || rc=$?
+  [ "$rc" -eq 124 ] || fail "caller timeout did not fire first (rc=$rc)"
+  "$real_sleep" 5
+  [ ! -e "$marker" ] || fail "a TERM-resistant scan child outlived the scan deadline after its caller timed out"
+  pass "scan deadline still kills its work after a caller timeout"
+}
+
 test_full_scan_budget_includes_wake_lock_wait() {
   local holder rc=0 i
   make_world wake-lock; write_child "$MAIN" child 'done: green'
@@ -1541,6 +1569,7 @@ test_watcher_poll_delivers_child_ledger_line_to_parent
 test_stalled_state_read_is_bounded_and_scan_progresses
 test_stalled_liveness_read_is_bounded_and_scan_progresses
 test_scan_worker_bounds_scan_lock_without_caller
+test_scan_deadline_survives_caller_timeout
 test_full_scan_budget_includes_wake_lock_wait
 test_notice_recovery_does_not_duplicate_wake
 test_missing_parent_binding_names_itself
