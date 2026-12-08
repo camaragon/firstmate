@@ -50,9 +50,10 @@
 # state-read bound: whole-second arithmetic can otherwise round a small budget
 # to zero mid-scan, and an invocation that exits having visited nothing would
 # advance the durable cursor past a child it never examined. The locked scan
-# arms its own process-group timeout before taking the scan lock. It fires
-# one second after the budget to let the clean deadline path finish, and
-# still bounds lock waits if the caller's separate backstop is lost.
+# arms its own process-group timeout before taking the scan lock, so lock
+# waits stay bounded even when its caller is gone. It fires one second after
+# the budget to let the clean deadline path finish, and it alone owns the
+# cleanup of that process group.
 #
 # It considers only a direct ordinary crewmate whose newest meta, status, or
 # turn-ended mtime is older than that interval and whose last status is not
@@ -822,7 +823,7 @@ case "$mode" in
       --startup) startup=1 ;;
       *) printf 'usage: fm-inactive-reconcile.sh scan [--startup]\n' >&2; exit 2 ;;
     esac
-    if fm_run_timed $((FM_INACTIVE_RECONCILE_BUDGET_SECS + 1)) "$0" _scan-locked "$startup"; then
+    if "$0" _scan-locked "$startup"; then
       :
     elif [ "$?" -ne 124 ]; then
       exit 1
