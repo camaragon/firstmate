@@ -4,6 +4,8 @@ set -u
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$ROOT/bin/fm-timeout-lib.sh"
 
 RECON="$ROOT/bin/fm-inactive-reconcile.sh"
 DRAIN="$ROOT/bin/fm-wake-drain.sh"
@@ -1131,8 +1133,31 @@ SH
   pass "stalled liveness reads are bounded without starving later children"
 }
 
+run_scan_worker_with_deadline() {
+  # A longer test-only guard makes a missing worker deadline fail promptly.
+  # The intervening shell distinguishes the worker's exit from the guard's.
+  fm_run_timed 5 env PATH="$WORLD/fakebin:$PATH" FM_HOME="$MAIN" \
+    FM_INACTIVE_RECONCILE_BUDGET_SECS=1 FM_INACTIVE_RECONCILE_SECS=60 \
+    FM_INACTIVE_CREW_STATE_BIN="$WORLD/fakebin/fm-crew-state.sh" \
+    FM_FAKE_CREW_STATE=done FM_FORGE_LOG="$WORLD/forge.log" \
+    bash -c '"$@"; [ "$?" -eq 124 ]' _ "$RECON" _scan-locked 1
+}
+
+test_scan_worker_bounds_scan_lock_without_caller() {
+  local lock
+  make_world scan-lock
+  lock="$MAIN/state/.inactive-outcome-reconcile.lock"
+  mkdir "$lock"
+  printf '%s\n' "$$" > "$lock/pid"
+
+  run_scan_worker_with_deadline || fail "scan worker did not time out waiting for the scan lock"
+  [ "$(cat "$lock/pid")" = "$$" ] || fail "scan worker disturbed a live scan lock"
+  [ ! -e "$MAIN/state/.inactive-outcome-reconcile" ] || fail "scan worker advanced the cursor without the lock"
+  pass "scan worker bounds scan lock contention without the caller's timeout"
+}
+
 test_full_scan_budget_includes_wake_lock_wait() {
-  local holder started elapsed i
+  local holder rc=0 i
   make_world wake-lock; write_child "$MAIN" child 'done: green'
   FM_HOME="$MAIN" FM_STATE_OVERRIDE="$MAIN/state" bash -c '
     . "$1/bin/fm-wake-lib.sh"
@@ -1145,15 +1170,14 @@ test_full_scan_budget_includes_wake_lock_wait() {
   while [ "$i" -lt 30 ] && [ ! -e "$WORLD/lock-ready" ]; do sleep 0.1; i=$((i + 1)); done
   [ -e "$WORLD/lock-ready" ] || fail "wake lock holder did not start"
 
-  started=$(date +%s)
-  FM_INACTIVE_RECONCILE_BUDGET_SECS=1 FM_FAKE_CREW_STATE='done' run_reconcile "$MAIN" --startup
-  elapsed=$(( $(date +%s) - started ))
+  run_scan_worker_with_deadline || rc=$?
   reap "$holder"
-  # The unbounded wake-lock wait is ended by the process-group backstop, which
-  # fires one second after the budget; the bound proves the scan cannot ride
-  # the 30-second lock hold.
-  [ "$elapsed" -le 4 ] || fail "wake lock wait exceeded aggregate scan budget (${elapsed}s)"
-  pass "aggregate scan budget includes durable wake operations"
+  [ "$rc" -eq 0 ] || fail "scan worker did not time out waiting for the wake lock"
+  [ "$(outcome_count "$MAIN" pending)" = 1 ] || fail "scan worker did not reach the wake publication"
+  if grep -Fq 'inactive-outcome:' "$MAIN/state/.wake-queue" 2>/dev/null; then
+    fail "scan worker bypassed the live wake lock"
+  fi
+  pass "scan worker bounds durable wake operations without the caller's timeout"
 }
 
 # A secondmate home seeded without its parent binding cannot report ANY terminal
@@ -1516,6 +1540,7 @@ test_watcher_hook_and_idle_secondmate_exemption
 test_watcher_poll_delivers_child_ledger_line_to_parent
 test_stalled_state_read_is_bounded_and_scan_progresses
 test_stalled_liveness_read_is_bounded_and_scan_progresses
+test_scan_worker_bounds_scan_lock_without_caller
 test_full_scan_budget_includes_wake_lock_wait
 test_notice_recovery_does_not_duplicate_wake
 test_missing_parent_binding_names_itself
